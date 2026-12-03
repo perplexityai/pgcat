@@ -4584,19 +4584,9 @@ where
                     client_given_name
                 );
 
-                error_response(
-                    &mut self.write,
-                    &format!(
-                        "prepared statement \"{}\" does not exist",
-                        client_given_name
-                    ),
-                )
-                .await?;
+                self.extended_protocol_error = Some(unknown_statement_error(&client_given_name));
 
-                Err(Error::ClientError(format!(
-                    "Prepared statement `{}` doesn't exist",
-                    client_given_name
-                )))
+                Ok(())
             }
         }
     }
@@ -4681,19 +4671,9 @@ where
             None => {
                 debug!("Got describe for unknown prepared statement {:?}", describe);
 
-                error_response(
-                    &mut self.write,
-                    &format!(
-                        "prepared statement \"{}\" does not exist",
-                        client_given_name
-                    ),
-                )
-                .await?;
+                self.extended_protocol_error = Some(unknown_statement_error(&client_given_name));
 
-                Err(Error::ClientError(format!(
-                    "Prepared statement `{}` doesn't exist",
-                    client_given_name
-                )))
+                Ok(())
             }
         }
     }
@@ -5164,6 +5144,15 @@ fn stale_plan_error() -> String {
     with_sqlstate(
         PLUGIN_FAILED,
         "the plugin configuration changed after the statement was planned, send it again",
+    )
+}
+
+/// Postgres SQLSTATE 26000 (`invalid_sql_statement_name`) for a Bind or
+/// Describe targeting a prepared statement name that does not exist.
+fn unknown_statement_error(name: &str) -> String {
+    with_sqlstate(
+        "26000",
+        &format!("prepared statement \"{}\" does not exist", name),
     )
 }
 

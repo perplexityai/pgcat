@@ -1,7 +1,5 @@
 -- pool: psql_tx
 -- pool: psql_tx_small_cache
--- xfail: DISCARD ALL / DEALLOCATE ALL drop pgcat's server-side PGCAT_n statements but pgcat keeps them in its server cache, so every later client running that SQL on the connection gets "prepared statement PGCAT_n does not exist"
--- xfail-shows: ERROR:  prepared statement "PGCAT_\d+" does not exist
 -- A client's DISCARD ALL or DEALLOCATE ALL removes only its own prepared
 -- statements (as in Postgres), and must not break other clients that share
 -- the server connection.
