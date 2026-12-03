@@ -172,6 +172,16 @@ impl StatementPlans {
         self.cached.remove(name)
     }
 
+    /// Drop every tracked statement (for example after `DEALLOCATE ALL` or
+    /// `DISCARD ALL` finishes on the server).
+    pub fn clear(&mut self) {
+        self.plans.clear();
+        self.origins.clear();
+        self.effects.clear();
+        self.cached.clear();
+        self.journal.clear();
+    }
+
     /// The buffered batch went to the server: its changes stand.
     pub fn commit(&mut self) {
         self.journal.clear();
@@ -356,5 +366,19 @@ mod tests {
         let entry = statements.cached("s").expect("held");
         assert!(entry.rewritten);
         assert_eq!(entry.label.as_deref(), Some(&Snap::Unparsed));
+    }
+
+    #[test]
+    fn clear_drops_every_tracked_statement() {
+        let mut statements = StatementPlans::default();
+        statements.set("s".into(), None, None, BEGINS);
+        statements.cache("s".into(), Some(cached("SELECT 1", false, None)));
+        statements.commit();
+
+        statements.clear();
+        assert!(statements.is_empty());
+        assert!(!statements.has_origins());
+        assert!(!statements.has_effects());
+        assert!(statements.cached("s").is_none());
     }
 }

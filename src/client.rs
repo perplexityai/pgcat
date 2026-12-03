@@ -5038,6 +5038,10 @@ where
                     }
 
                     let (error, ready_for_query) = server.last_reply();
+                    if server.last_reply_deallocated_all() {
+                        self.statements.clear();
+                        self.local_statements.clear();
+                    }
                     if let Some(bound) = self.bound_since_reload.as_mut() {
                         bound.answered(error, ready_for_query.is_some());
                     }
