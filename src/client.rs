@@ -90,6 +90,14 @@ pub struct Client<S, T> {
     /// until the server has answered the messages before them.
     held_replies: HeldReplies,
 
+    /// Parses in the current extended-protocol batch: `(position, client_name, sent_to_server)`.
+    /// Used when `DEALLOCATE ALL` / `DISCARD ALL` completes mid-pipeline so
+    /// statements parsed after it in the same batch are not wiped.
+    batch_parses: Vec<(usize, String, bool)>,
+    batch_answered: usize,
+    batch_deallocated_at: Option<usize>,
+    batch_errored: bool,
+
     /// Address
     addr: std::net::SocketAddr,
 
@@ -1178,6 +1186,10 @@ where
             buffer: BytesMut::with_capacity(8196),
             response_message_queue_buffer: BytesMut::with_capacity(8196),
             held_replies: HeldReplies::default(),
+            batch_parses: Vec::new(),
+            batch_answered: 0,
+            batch_deallocated_at: None,
+            batch_errored: false,
             addr,
             cancel_mode: false,
             transaction_mode,
@@ -1250,6 +1262,10 @@ where
             buffer: BytesMut::with_capacity(8196),
             response_message_queue_buffer: BytesMut::with_capacity(8196),
             held_replies: HeldReplies::default(),
+            batch_parses: Vec::new(),
+            batch_answered: 0,
+            batch_deallocated_at: None,
+            batch_errored: false,
             addr,
             cancel_mode: true,
             transaction_mode: false,
@@ -4462,7 +4478,7 @@ where
             _ => None,
         };
         self.statements.cache(
-            client_given_name,
+            client_given_name.clone(),
             Some(Cached {
                 parse: new_parse.clone(),
                 hash,
@@ -4473,7 +4489,7 @@ where
         self.extended_protocol_data_buffer
             .push_back(ExtendedProtocolData::create_new_parse(
                 rewritten,
-                Some((new_parse.clone(), hash)),
+                Some((client_given_name, new_parse.clone(), hash)),
             ));
 
         Ok(())
@@ -4713,11 +4729,15 @@ where
         // The batch's messages sent to the server so far.
         let mut sent = 0;
         self.held_replies.clear();
+        self.batch_parses.clear();
+        self.batch_answered = 0;
+        self.batch_deallocated_at = None;
+        self.batch_errored = false;
         while let Some(protocol_data) = self.extended_protocol_data_buffer.pop_front() {
             match protocol_data {
                 ExtendedProtocolData::Parse { data, metadata } => {
                     debug!("Have parse in extended buffer");
-                    let (parse, hash) = match metadata {
+                    let (client_name, parse, hash) = match metadata {
                         Some(metadata) => metadata,
                         None => {
                             let first_char_in_name = *data.get(5).unwrap_or(&0);
@@ -4732,6 +4752,7 @@ where
 
                     if server.has_prepared_statement(&parse.name) {
                         debug!("Prepared statement `{}` found in server cache", parse.name);
+                        self.batch_parses.push((sent, client_name, false));
                         self.reply_in_turn(sent, parse_complete());
                         continue;
                     } else {
@@ -4743,6 +4764,7 @@ where
                             false, &hash, &parse, &pool, server, &address,
                         )
                         .await?;
+                        self.batch_parses.push((sent + 1, client_name, true));
                         self.buffer.put(&data[..]);
                     }
                 }
@@ -4877,6 +4899,10 @@ where
         self.pending_identity.clear();
         self.pending_session_reset = false;
         self.batch_begins = false;
+        self.batch_parses.clear();
+        self.batch_answered = 0;
+        self.batch_deallocated_at = None;
+        self.batch_errored = false;
         self.statements.rollback();
         while let Some((name, was_ender, was_releaser)) = self.enders_journal.pop() {
             match was_ender {
@@ -4978,6 +5004,67 @@ where
         }
     }
 
+    /// Clear the client's prepared-statement maps when the server completed
+    /// `DEALLOCATE ALL` or `DISCARD ALL`, preserving any statements parsed
+    /// after that command in the same pipelined batch.
+    fn observe_deallocate_in_reply(
+        &mut self,
+        message: &BytesMut,
+        deallocated: bool,
+        reply_done: bool,
+    ) -> Result<(), Error> {
+        if self.batch_parses.is_empty() {
+            if deallocated {
+                self.statements.clear();
+                self.local_statements.clear();
+            }
+            return Ok(());
+        }
+
+        for frame in split_messages(message)? {
+            let code = frame[0];
+            match code {
+                b'1' | b'2' | b'3' | b'T' | b'n' | b'C' | b'I' | b's' if !self.batch_errored => {
+                    self.batch_answered += 1;
+                    if code == b'C' {
+                        if let Some(tag) = command_complete_tag(&frame) {
+                            if tag == "DEALLOCATE ALL" || tag == "DISCARD ALL" {
+                                self.batch_deallocated_at = Some(self.batch_answered);
+                            }
+                        }
+                    }
+                }
+                b'E' => self.batch_errored = true,
+                _ => (),
+            }
+        }
+
+        if reply_done {
+            if let Some(reset_at) = self.batch_deallocated_at.take() {
+                let keep: HashSet<String> = self
+                    .batch_parses
+                    .iter()
+                    .filter(|(pos, _, sent_to_server)| {
+                        let after_reset = if *sent_to_server {
+                            *pos > reset_at
+                        } else {
+                            *pos >= reset_at
+                        };
+                        after_reset && *pos <= self.batch_answered
+                    })
+                    .map(|(_, name, _)| name.clone())
+                    .collect();
+                self.statements.clear_except(&keep);
+                self.local_statements.retain(|name, _| keep.contains(name));
+            }
+            self.batch_parses.clear();
+            self.batch_answered = 0;
+            self.batch_errored = false;
+        }
+
+        Ok(())
+    }
+
     async fn receive_server_message(
         &mut self,
         server: &mut Server,
@@ -5018,10 +5105,11 @@ where
                     }
 
                     let (error, ready_for_query) = server.last_reply();
-                    if server.last_reply_deallocated_all() {
-                        self.statements.clear();
-                        self.local_statements.clear();
-                    }
+                    self.observe_deallocate_in_reply(
+                        &message,
+                        server.last_reply_deallocated_all(),
+                        !server.is_data_available(),
+                    )?;
                     if let Some(bound) = self.bound_since_reload.as_mut() {
                         bound.answered(error, ready_for_query.is_some());
                     }
@@ -5154,6 +5242,13 @@ fn unknown_statement_error(name: &str) -> String {
         "26000",
         &format!("prepared statement \"{}\" does not exist", name),
     )
+}
+
+/// Extract the null-terminated command tag from a `CommandComplete` (`'C'`) frame.
+fn command_complete_tag(frame: &[u8]) -> Option<&str> {
+    let body = frame.get(5..)?;
+    let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
+    std::str::from_utf8(&body[..end]).ok()
 }
 
 /// SHOW PGCAT_IDENTITY's row: whether an identity is set, and its token's

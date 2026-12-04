@@ -156,3 +156,53 @@ def test_client_statement_map_cleared_after_reset(pgcat, reset_sql):
         assert rows == ["after"]
     finally:
         sock.close()
+
+
+@pytest.mark.parametrize("reset_sql", ["DEALLOCATE ALL", "DISCARD ALL"])
+def test_pipelined_reset_followed_by_parse(pgcat, reset_sql):
+    """A Parse pipelined after DEALLOCATE ALL / DISCARD ALL in the same Sync batch
+    must survive in both the client's statement map and the server's cache."""
+    # Use a distinct SQL per parametrization so the Parse actually goes to Postgres
+    # after the reset rather than hitting a pre-existing server-cache entry.
+    after_sql = f"SELECT 'after_{reset_sql.split()[0].lower()}'::text"
+    expected_val = f"after_{reset_sql.split()[0].lower()}"
+
+    sock, message = raw_connect()
+    try:
+        sock.sendall(
+            parse("s_reset", reset_sql)
+            + parse("s_before", "SELECT 'before'::text")
+            + SYNC
+        )
+        errors, _ = answer(message)
+        assert errors == []
+
+        # Pipeline: execute DEALLOCATE/DISCARD ALL, then Parse s_after before Sync.
+        sock.sendall(
+            bind("s_reset")
+            + execute()
+            + parse("s_after", after_sql)
+            + SYNC
+        )
+        errors, _ = answer(message)
+        assert errors == []
+
+        # s_after was created after the reset, so binding it must succeed.
+        sock.sendall(bind("s_after") + execute() + SYNC)
+        errors, rows = answer(message)
+        assert errors == []
+        assert rows == [expected_val]
+
+        # s_before was created before the reset, so it must be gone.
+        sock.sendall(bind("s_before") + execute() + SYNC)
+        errors, _ = answer(message)
+        assert errors
+        assert b'prepared statement "s_before" does not exist' in errors[0]
+    finally:
+        sock.close()
+
+    # Another client preparing the same SQL on the shared backend must not hit
+    # 42P05 ("prepared statement PGCAT_N already exists").
+    with psycopg.connect(dsn(), autocommit=True, prepare_threshold=0) as c2:
+        assert c2.execute(after_sql).fetchone() == (expected_val,)
+

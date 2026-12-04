@@ -5,7 +5,7 @@
 //! Parses and Closes change them only if the batch is sent: a name must never
 //! pair one statement's SQL with another's plan or effects.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use bytes::BytesMut;
@@ -179,6 +179,20 @@ impl StatementPlans {
         self.origins.clear();
         self.effects.clear();
         self.cached.clear();
+        self.journal.clear();
+    }
+
+    /// Drop every tracked statement except those named in `keep` (e.g. statements
+    /// parsed after `DEALLOCATE ALL` in the same pipelined batch).
+    pub fn clear_except(&mut self, keep: &HashSet<String>) {
+        if keep.is_empty() {
+            self.clear();
+            return;
+        }
+        self.plans.retain(|name, _| keep.contains(name));
+        self.origins.retain(|name, _| keep.contains(name));
+        self.effects.retain(|name, _| keep.contains(name));
+        self.cached.retain(|name, _| keep.contains(name));
         self.journal.clear();
     }
 
@@ -380,5 +394,23 @@ mod tests {
         assert!(!statements.has_origins());
         assert!(!statements.has_effects());
         assert!(statements.cached("s").is_none());
+    }
+
+    #[test]
+    fn clear_except_keeps_named_statements() {
+        let mut statements = StatementPlans::default();
+        statements.set("before".into(), None, None, BEGINS);
+        statements.cache("before".into(), Some(cached("SELECT 1", false, None)));
+        statements.set("after".into(), None, None, BEGINS);
+        statements.cache("after".into(), Some(cached("SELECT 2", false, None)));
+        statements.commit();
+
+        let keep: HashSet<String> = ["after".to_string()].into_iter().collect();
+        statements.clear_except(&keep);
+
+        assert!(statements.cached("before").is_none());
+        assert!(statements.effects("before").is_none());
+        assert_eq!(query(&statements, "after").as_deref(), Some("SELECT 2"));
+        assert_eq!(statements.effects("after"), Some(BEGINS));
     }
 }
