@@ -2157,6 +2157,11 @@ where
                                     .await?;
                                 let response =
                                     self.rewrite_response(response, server, &pool).await?;
+                                self.observe_deallocate_in_reply(
+                                    &response,
+                                    server.last_reply_deallocated_all(),
+                                    !server.is_data_available(),
+                                );
                                 let response = self.splice_held_replies(response, server)?;
 
                                 if server.is_data_available() {
@@ -2419,6 +2424,11 @@ where
                                 )
                                 .await?;
                             failed |= server.last_reply().0;
+                            self.observe_deallocate_in_reply(
+                                &response,
+                                server.last_reply_deallocated_all(),
+                                !server.is_data_available(),
+                            );
 
                             match write_all_flush(&mut self.write, &response).await {
                                 Ok(_) => (),
@@ -4960,6 +4970,11 @@ where
                 .receive_server_message(server, address, pool, client_stats)
                 .await?;
             let response = self.rewrite_response(response, server, pool).await?;
+            self.observe_deallocate_in_reply(
+                &response,
+                server.last_reply_deallocated_all(),
+                !server.is_data_available(),
+            );
             let response = self.splice_held_replies(response, server)?;
             let response = self.finish_batch(response, server).await?;
 
@@ -5004,30 +5019,39 @@ where
         }
     }
 
-    /// Clear the client's prepared-statement maps when the server completed
-    /// `DEALLOCATE ALL` or `DISCARD ALL`, preserving any statements parsed
-    /// after that command in the same pipelined batch.
-    fn observe_deallocate_in_reply(
-        &mut self,
-        message: &BytesMut,
-        deallocated: bool,
-        reply_done: bool,
-    ) -> Result<(), Error> {
+    /// Clear the client's named prepared-statement maps when the server completed
+    /// `DEALLOCATE ALL` or `DISCARD ALL`, preserving the unnamed statement (`""`)
+    /// and any statements parsed after that command in the same pipelined batch.
+    fn observe_deallocate_in_reply(&mut self, message: &[u8], reset: bool, reply_done: bool) {
         if self.batch_parses.is_empty() {
-            if deallocated {
-                self.statements.clear();
-                self.local_statements.clear();
+            if reset {
+                self.statements.clear_named();
+                self.local_statements.retain(|name, _| name.is_empty());
             }
-            return Ok(());
+            return;
         }
 
-        for frame in split_messages(message)? {
-            let code = frame[0];
+        let mut offset = 0;
+        while offset + 5 <= message.len() {
+            let code = message[offset];
+            let len = i32::from_be_bytes([
+                message[offset + 1],
+                message[offset + 2],
+                message[offset + 3],
+                message[offset + 4],
+            ]);
+            if len < 4 {
+                break;
+            }
+            let end = offset + 1 + len as usize;
+            if end > message.len() {
+                break;
+            }
             match code {
                 b'1' | b'2' | b'3' | b'T' | b'n' | b'C' | b'I' | b's' if !self.batch_errored => {
                     self.batch_answered += 1;
                     if code == b'C' {
-                        if let Some(tag) = command_complete_tag(&frame) {
+                        if let Some(tag) = command_complete_tag(&message[offset..end]) {
                             if tag == "DEALLOCATE ALL" || tag == "DISCARD ALL" {
                                 self.batch_deallocated_at = Some(self.batch_answered);
                             }
@@ -5037,11 +5061,12 @@ where
                 b'E' => self.batch_errored = true,
                 _ => (),
             }
+            offset = end;
         }
 
         if reply_done {
             if let Some(reset_at) = self.batch_deallocated_at.take() {
-                let keep: HashSet<String> = self
+                let mut keep: HashSet<String> = self
                     .batch_parses
                     .iter()
                     .filter(|(pos, _, sent_to_server)| {
@@ -5054,6 +5079,7 @@ where
                     })
                     .map(|(_, name, _)| name.clone())
                     .collect();
+                keep.insert(String::new());
                 self.statements.clear_except(&keep);
                 self.local_statements.retain(|name, _| keep.contains(name));
             }
@@ -5061,8 +5087,6 @@ where
             self.batch_answered = 0;
             self.batch_errored = false;
         }
-
-        Ok(())
     }
 
     async fn receive_server_message(
@@ -5105,11 +5129,6 @@ where
                     }
 
                     let (error, ready_for_query) = server.last_reply();
-                    self.observe_deallocate_in_reply(
-                        &message,
-                        server.last_reply_deallocated_all(),
-                        !server.is_data_available(),
-                    )?;
                     if let Some(bound) = self.bound_since_reload.as_mut() {
                         bound.answered(error, ready_for_query.is_some());
                     }

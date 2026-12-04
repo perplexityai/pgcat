@@ -182,6 +182,15 @@ impl StatementPlans {
         self.journal.clear();
     }
 
+    /// Drop every named tracked statement, preserving the unnamed statement (`""`).
+    pub fn clear_named(&mut self) {
+        self.plans.retain(|name, _| name.is_empty());
+        self.origins.retain(|name, _| name.is_empty());
+        self.effects.retain(|name, _| name.is_empty());
+        self.cached.retain(|name, _| name.is_empty());
+        self.journal.clear();
+    }
+
     /// Drop every tracked statement except those named in `keep` (e.g. statements
     /// parsed after `DEALLOCATE ALL` in the same pipelined batch).
     pub fn clear_except(&mut self, keep: &HashSet<String>) {

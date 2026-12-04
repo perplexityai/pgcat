@@ -1304,6 +1304,7 @@ impl Server {
     fn clear_prepared_statement_cache(&mut self) {
         if let Some(cache) = &mut self.prepared_statement_cache {
             cache.clear();
+            self.stats.prepared_cache_clear();
         }
     }
 
