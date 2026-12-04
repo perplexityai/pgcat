@@ -226,4 +226,8 @@ impl ServerStats {
         self.prepared_eviction_count.fetch_add(1, Ordering::Relaxed);
         self.prepared_cache_size.fetch_sub(1, Ordering::Relaxed);
     }
+
+    pub fn prepared_cache_clear(&self) {
+        self.prepared_cache_size.store(0, Ordering::Relaxed);
+    }
 }
