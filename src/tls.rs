@@ -16,13 +16,28 @@ use tokio_rustls::TlsAcceptor;
 use crate::config::get_config;
 use crate::errors::Error;
 
-/// The crypto provider for every TLS config pgcat builds: rustls' ring
-/// provider, with its default cipher suites and key exchange groups.
+#[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))]
+compile_error!("enable either the `ring` (default) or `aws-lc-rs` feature");
+
+/// The crypto provider for every TLS config pgcat builds: `aws-lc-rs`
+/// (with post-quantum key exchange preferred) when the `aws-lc-rs` feature is
+/// enabled, otherwise `ring`.
 ///
 /// Configs name it explicitly instead of relying on a process-wide default,
 /// which rustls can't pick when more than one provider is compiled in.
 pub fn crypto_provider() -> Arc<CryptoProvider> {
-    Arc::new(crypto::ring::default_provider())
+    #[cfg(feature = "aws-lc-rs")]
+    {
+        Arc::new(crypto::aws_lc_rs::default_provider())
+    }
+    #[cfg(all(not(feature = "aws-lc-rs"), feature = "ring"))]
+    {
+        Arc::new(crypto::ring::default_provider())
+    }
+    #[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))]
+    {
+        unreachable!()
+    }
 }
 
 // TLS
@@ -335,5 +350,86 @@ mod tests {
         let name3 = ServerName::try_from("192.168.1.1");
         // IP addresses should work with IpAddress variant
         assert!(name3.is_ok());
+    }
+
+    fn assert_provider_client_and_handshake(expected_kx: rustls::NamedGroup) {
+        let provider = crypto_provider();
+        assert_eq!(provider.kx_groups[0].name(), expected_kx);
+
+        let client_config = Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(NoCertificateVerification::new()))
+                .with_no_client_auth(),
+        );
+
+        let cert_path = Path::new(".circleci/server.cert");
+        let key_path = Path::new(".circleci/server.key");
+        if !cert_path.exists() || !key_path.exists() {
+            return;
+        }
+
+        let certs = load_certs(cert_path).unwrap();
+        let mut keys = load_keys(key_path).unwrap();
+        // .circleci/server.key carries PKCS#8 DER under a legacy RSA PEM label.
+        let key = PrivateKeyDer::Pkcs8(keys.remove(0).secret_der().to_vec().into());
+
+        let server_config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .unwrap(),
+        );
+
+        let mut client = rustls::ClientConnection::new(
+            client_config,
+            ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
+        let mut server = rustls::ServerConnection::new(server_config).unwrap();
+
+        let mut buf = Vec::new();
+        while client.is_handshaking() || server.is_handshaking() {
+            if client.wants_write() {
+                buf.clear();
+                client.write_tls(&mut buf).unwrap();
+                server.read_tls(&mut &buf[..]).unwrap();
+                server.process_new_packets().unwrap();
+            }
+            if server.wants_write() {
+                buf.clear();
+                server.write_tls(&mut buf).unwrap();
+                client.read_tls(&mut &buf[..]).unwrap();
+                client.process_new_packets().unwrap();
+            }
+        }
+
+        assert_eq!(
+            client.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+        assert_eq!(
+            client
+                .negotiated_key_exchange_group()
+                .expect("negotiated key exchange group")
+                .name(),
+            expected_kx
+        );
+    }
+
+    #[cfg(feature = "aws-lc-rs")]
+    #[test]
+    fn test_crypto_provider_aws_lc_rs_prefers_post_quantum() {
+        assert_provider_client_and_handshake(rustls::NamedGroup::X25519MLKEM768);
+    }
+
+    #[cfg(all(not(feature = "aws-lc-rs"), feature = "ring"))]
+    #[test]
+    fn test_crypto_provider_ring_handshake() {
+        assert_provider_client_and_handshake(rustls::NamedGroup::X25519);
     }
 }
