@@ -205,6 +205,19 @@ class PostgresSocket
     log "[F] Sent f message"
   end
 
+  # A Close ('C') message whose declared length (4) covers only the length
+  # field, so the body the parser expects (statement/portal type byte + name)
+  # is missing. The pooler must reject this without panicking or leaving the
+  # checked-out backend dirty.
+  def send_malformed_close_message
+    message = []
+    message << "C".ord
+    message << [4].pack('l>').unpack('CCCC') # declared length 4, no body
+    message.flatten!
+    @socket.write(message.flatten.pack('C*'))
+    log "[F] Sent malformed Close message (empty body)"
+  end
+
   def send_flush_message
     message = []
     message << "H".ord

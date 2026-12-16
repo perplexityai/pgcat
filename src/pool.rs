@@ -1316,7 +1316,22 @@ impl ManageConnection for ServerPool {
 
     /// Synchronously determine if the connection is no longer usable, if possible.
     fn has_broken(&self, conn: &mut Self::Connection) -> bool {
-        conn.is_bad()
+        if conn.is_bad() {
+            return true;
+        }
+
+        // A connection whose client never completed checkin_cleanup() (panic,
+        // early return, cancellation) may still carry that client's transaction
+        // and session state, so it must not be handed to the next client.
+        if conn.pending_checkin_cleanup() {
+            warn!(
+                "Server {:?} discarded: previous client did not complete checkin cleanup",
+                conn.address()
+            );
+            return true;
+        }
+
+        false
     }
 }
 
