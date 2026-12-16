@@ -1756,6 +1756,10 @@ where
             let address = connection.1;
             let server = &mut *reference;
 
+            // Until checkin_cleanup() succeeds, the pool discards this
+            // connection instead of reusing it if we drop it.
+            server.mark_checked_out();
+
             // Server is assigned to the client in case the client wants to
             // cancel a query later.
             server.claim(self.process_id, self.secret_key);

@@ -335,6 +335,13 @@ pub struct Server {
     /// Is the server broken? We'll remote it from the pool if so.
     bad: bool,
 
+    /// Set when a client takes this connection and cleared only when
+    /// checkin_cleanup() completes. If the client handler exits any other way
+    /// (panic, early `?` return, cancellation) the connection may still carry
+    /// that client's transaction and session state, so the pool must discard
+    /// it rather than hand it to the next client.
+    pending_checkin_cleanup: bool,
+
     /// If server connection requires reset statements before checkin
     cleanup_state: CleanupState,
 
@@ -866,6 +873,7 @@ impl Server {
                         in_copy_mode: false,
                         data_available: false,
                         bad: false,
+                        pending_checkin_cleanup: false,
                         cleanup_state: CleanupState::new(),
                         transaction_failed: false,
                         tenant: TenantParameter::Unknown,
@@ -1650,7 +1658,27 @@ impl Server {
             self.tenant = TenantParameter::Unknown;
         }
 
+        // A ROLLBACK that did not leave the server idle leaves state we cannot
+        // clear from here. The connection must not be reused.
+        if self.in_transaction() || self.in_copy_mode() {
+            self.mark_bad("server still in transaction or copy mode after checkin cleanup");
+            return Ok(());
+        }
+
+        self.pending_checkin_cleanup = false;
+
         Ok(())
+    }
+
+    /// Called when a client takes this connection from the pool. Until
+    /// checkin_cleanup() succeeds, the pool treats the connection as broken.
+    pub fn mark_checked_out(&mut self) {
+        self.pending_checkin_cleanup = true;
+    }
+
+    /// The last client to hold this connection did not finish checkin_cleanup().
+    pub fn pending_checkin_cleanup(&self) -> bool {
+        self.pending_checkin_cleanup
     }
 
     /// get Server stats
